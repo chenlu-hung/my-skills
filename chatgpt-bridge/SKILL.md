@@ -27,11 +27,37 @@ next call starts from nothing. That is the right mode for almost every question.
 
 Long or multi-line prompts belong in `--prompt-file`; shell quoting is the usual
 way this goes wrong. `--json` prints
-`{"ok", "answer", "elapsed_s", "error", "chat_url", "conversation_id", "project_id", "temporary", "skills"}`,
+`{"ok", "sent", "answer", "elapsed_s", "error", "chat_url", "conversation_id", "project_id", "temporary", "skills", "model"}`,
 and exit status is 0 only when an answer was actually captured — check one or the
 other, since a timeout still prints whatever partial text had arrived. `skills`
 names the ChatGPT skills the turn used, which is how to tell whether a skill the
 user expects actually fired.
+
+**Do not tell the user a question was sent because the command is running.** It has
+been sent once stderr says `chatgpt-ask: sent, waiting for the answer`; `"sent"` in
+the JSON says the same afterwards. `"sent": false` means nothing reached ChatGPT and
+asking again is safe. `"sent": true` with an error means it did, so look before
+asking twice.
+
+## Which model answers
+
+Unless told otherwise a question goes to whatever the app has selected, and in a
+temporary chat a workspace policy decides that — it can be an old model. Stderr
+(`chatgpt-ask: model …`) and `"model"` in the JSON always say which one it was.
+
+```sh
+chatgpt-ask --list-models                          # what there is; sends nothing
+chatgpt-ask --model best --prompt-file q.txt       # newest version, highest setting
+chatgpt-ask --model "6.2 高" --prompt "..."         # one of the listed names, or words of it
+```
+
+- Pass `--model best` when the answer is worth waiting for: a review, a proof, a
+  second opinion on a hard decision, or whenever the user asks for the strongest
+  model. That is a Pro model today and can take ten minutes and more, so run the
+  call **in the background**; the default timeout becomes an hour.
+- For a quick question leave `--model` out, or name a fast one.
+- Tell the user which model answered. If the app cannot switch to the model asked
+  for, the call fails before anything is sent.
 
 ## Research collaboration — projects and saved threads
 
@@ -96,10 +122,12 @@ chats the sidebar shows for the project.
 | `--keep-chat` | ask in whatever thread is open (temporary or not) instead of a new temporary one |
 | `--read ID\|URL` | print the thread's transcript; sends nothing |
 | `--list-project [NAME]` | list projects, or one project's chats, files and instructions; sends nothing |
+| `--model NAME` | model to ask: a name from `--list-models`, or `best` |
+| `--list-models` | list the models a temporary chat offers, and the one it starts on; sends nothing |
 | `--tag TEXT` | prefix for questions that land in a saved thread (default `【Claude Code】`) |
 | `--allow-history` | proceed even when temporary chat is unavailable, saving the thread to history |
 | `--keep-app` | leave the app running afterwards, saving ~15s of relaunch on the next call |
-| `--timeout` | seconds to wait for the answer (default 300; 900 for saved threads) |
+| `--timeout` | seconds to wait for the answer (default 300; 900 for saved threads; 3600 with a Pro model) |
 | `--port` | debugging port (default 9222) |
 | `--doctor` | report what this host allows, and exit |
 
@@ -151,6 +179,9 @@ prints the host, whether the app is installed and running, whether the port is
 being served, whether this call may manage the app, and a verdict. Most failures
 are one of: no signed-in app, a port nobody opened, or a host that isn't allowed to
 open one.
+
+`the question was NOT sent` means what it says: the text was typed but the app never
+took it, and the composer was cleared again.
 
 A failure that isn't in that list is usually the app having moved under an update.
 The script reads the app through React props and a few `data-*` attributes, all in

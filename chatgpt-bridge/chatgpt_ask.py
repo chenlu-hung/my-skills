@@ -14,6 +14,8 @@ allowance rather than the Codex quota that `codex exec` spends.
     chatgpt-ask --chat <id|url> --prompt-file q.txt           # continue a saved chat
     chatgpt-ask --read <id|url> > thread.md                   # transcript, nothing sent
     chatgpt-ask --list-project ["My research"]                # projects, or one's chats
+    chatgpt-ask --list-models                                 # what --model accepts
+    chatgpt-ask --model best --prompt-file q.txt              # newest model, highest setting
 
 The app is started and stopped for you. If nothing is listening on the port,
 this relaunches ChatGPT.app with it open and quits the app again on the way
@@ -34,8 +36,9 @@ user. Hence opening it per call rather than leaving it on.
 
 Exit status is 0 on success, 1 otherwise. `--json` prints a result object for
 programmatic callers; for a question that is
-{"ok", "answer", "elapsed_s", "error", "chat_url", "conversation_id",
- "project_id", "temporary", "skills"}.
+{"ok", "sent", "answer", "elapsed_s", "error", "chat_url", "conversation_id",
+ "project_id", "temporary", "skills", "model"}. `sent` tells a question that never
+left the composer from one whose answer did not arrive in time.
 
 Callers are usually agent CLIs -- Claude Code, Codex, opencode -- and two of
 those hosts restrict what may be done to the app. `--doctor` reports what this
@@ -81,6 +84,13 @@ TEMP_CHAT_PATTERN = r"暫存|temporary"
 # project would file these questions under it. Matching on a bare label is what
 # keeps a temporary question on the plain new chat.
 NEW_CHAT_LABELS = {"新對話", "新聊天", "new chat", "ny chatt", "新しいチャット", "neuer chat"}
+
+# `--model best`: the newest version at its highest setting, whatever it is called
+# this month.
+BEST_MODEL = "best"
+
+# Pro models think for ten minutes and more before the first word.
+PRO_TIMEOUT = 3600
 
 # What a non-temporary question is prefixed with. Everything typed through the
 # bridge shows up in the thread as the signed-in user's own message, so without
@@ -138,7 +148,11 @@ const router = () => {
   return p ? p.router : null;
 };
 const route = () => { const r = router(); return r ? r.state.location.pathname : null; };
-const composer = () => [...document.querySelectorAll('form[data-chatgpt-composer]')].find(shown) || null;
+// data-chatgpt-composer is not on every composer: since December 2026 the home
+// view the app launches into lacks it, while temporary chats carry both. So
+// either marks one, and the editor inside tells it from any other form.
+const composer = () => [...document.querySelectorAll('form[data-composer-placement], form[data-chatgpt-composer]')]
+  .find(f => shown(f) && f.querySelector('[contenteditable="true"]')) || null;
 const editor = () => { const f = composer(); return f ? f.querySelector('[contenteditable="true"]') : null; };
 const composerButtons = () => { const f = composer(); return f ? [...f.querySelectorAll('button')].filter(shown) : []; };
 const labelOf = (b) => (b.getAttribute('aria-label') || '').trim();
@@ -146,6 +160,35 @@ const composerState = () => {
   const f = composer();
   const p = f && propsUp(f, p => 'conversationId' in p && 'projectId' in p && 'isTemporaryChat' in p, 60);
   return p ? {conversationId: p.conversationId, projectId: p.projectId, temporary: !!p.isTemporaryChat, route: route()} : null;
+};
+// The model picker's own data: the versions it offers, and for each the settings
+// its slider steps through, weakest first.
+const modelButton = () => {
+  const menus = composerButtons().filter(b => b.getAttribute('aria-haspopup') === 'menu');
+  return menus.find(b => /模型|model/i.test(labelOf(b))) || null;
+};
+const modelState = () => {
+  const f = composer();
+  const p = f && propsUp(f, p => p.selectedModel && p.models && 'isTemporaryChat' in p, 60);
+  if (!p) return null;
+  const b = modelButton(), m = p.selectedModel;
+  return {
+    selected: {slug: m.slug, effort: m.thinkingEffort || null, version: m.versionId || null,
+               label: b ? (b.textContent || '').trim() : null},
+    versions: (p.models.versionOptions || []).map(v => ({
+      id: v.id, label: v.label,
+      options: (v.options || []).map((o, step) => ({
+        step, slug: o.slug, effort: o.thinkingEffort || null, title: o.title,
+        name: o.modelTitle || v.label, available: o.isAvailable !== false,
+      })),
+    })),
+  };
+};
+// A version's menu entry: its label, perhaps with a note after it ("GPT-5.6 將於…
+// 停用"), but not the label of a longer version number (GPT-6 is not GPT-6.2).
+const isVersion = (entry, label) => {
+  const text = (entry.textContent || '').trim();
+  return text.startsWith(label) && !/^[.\d]/.test(text.slice(label.length));
 };
 const timeline = () => [...document.querySelectorAll('[data-app-action-timeline-scroll]')].find(shown) || null;
 const turnEntries = () => {
@@ -301,7 +344,7 @@ def script(body, args=None):
 
 
 class CDPError(RuntimeError):
-    pass
+    sent = False  # whether the question had already left the composer
 
 
 # Chromium binds the debugging port to whichever loopback stack it picks at
@@ -453,6 +496,10 @@ def ensure_app(port, wait=45):
     raise CDPError(f"ChatGPT.app did not open port {port} within {wait}s")
 
 
+# Windows virtual key code, and the text the key types.
+KEYS = {"Enter": (13, "\r"), "Escape": (27, ""), "Home": (36, ""), "ArrowRight": (39, "")}
+
+
 class Page:
     """One CDP page target."""
 
@@ -465,7 +512,10 @@ class Page:
         mid = self._id
         await self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
         while True:
-            msg = json.loads(await asyncio.wait_for(self.ws.recv(), timeout))
+            try:
+                msg = json.loads(await asyncio.wait_for(self.ws.recv(), timeout))
+            except asyncio.TimeoutError:
+                raise CDPError(f"the app did not answer {method} within {timeout}s") from None
             if msg.get("id") == mid:
                 if "error" in msg:
                     raise CDPError(f"{method}: {msg['error']}")
@@ -484,6 +534,30 @@ class Page:
     async def run(self, body, args=None, timeout=30):
         """Run `body` as an async function with the page-side helpers in scope."""
         return await self.eval(script(body, args), timeout)
+
+    async def until(self, body, args=None, wait=10, step=0.15):
+        """Run `body` until it returns something truthy; the last value either way.
+
+        The waiting happens here and not in the page: the app's window is usually
+        hidden, and a hidden page's timers are throttled to about one a second.
+        """
+        deadline = time.time() + wait
+        while True:
+            value = await self.run(body, args)
+            if value or time.time() >= deadline:
+                return value
+            await asyncio.sleep(step)
+
+    async def key(self, name, times=1):
+        """Press a key at the input layer. Menus ignore synthetic clicks but take keys."""
+        code, text = KEYS[name]
+        for _ in range(times):
+            down = {"type": "keyDown", "key": name, "code": name, "windowsVirtualKeyCode": code}
+            if text:
+                down["text"] = text
+            await self.call("Input.dispatchKeyEvent", down)
+            await self.call("Input.dispatchKeyEvent", {
+                "type": "keyUp", "key": name, "code": name, "windowsVirtualKeyCode": code})
 
 
 def page_targets(port):
@@ -582,8 +656,21 @@ async def open_temporary(page, allow_history):
     return res["state"]
 
 
-async def list_projects(page):
-    return await page.run("return projectRows();")
+async def list_projects(page, wait=10, settle=1.5):
+    """The sidebar's projects, once the list has stopped growing.
+
+    On a cold launch the rows arrive a few at a time, so the first non-empty
+    answer can be one project out of a dozen.
+    """
+    deadline = time.time() + wait
+    rows, since = await page.run("return projectRows();"), time.time()
+    while time.time() < deadline and (not rows or time.time() - since < settle):
+        await asyncio.sleep(0.3)
+        now = await page.run("return projectRows();")
+        if len(now) != len(rows):
+            since = time.time()
+        rows = now
+    return rows
 
 
 def match_project(rows, query):
@@ -643,10 +730,147 @@ async def open_chat(page, ref, wait=25):
     return res
 
 
+# --- Choosing the model -----------------------------------------------------------
+#
+# What a new chat starts on is not up to the user alone: a workspace policy can
+# pin temporary chats to one model, and has pinned them to one that was a day
+# from being retired. So the model in use is always reported, and can be chosen.
+
+async def model_state(page, wait=10):
+    """The picker's current choice and everything it offers."""
+    deadline = time.time() + wait
+    while True:
+        state = await page.run("return modelState();")
+        if state and state["versions"]:
+            return state
+        if time.time() >= deadline:
+            return state
+        await asyncio.sleep(0.3)
+
+
+def option_name(version, option):
+    title = option["title"] or ""
+    return option["name"] if title and title in option["name"] else f"{option['name']} {title}".strip()
+
+
+def model_name(state):
+    """What the picker calls the model in use, with its version."""
+    now = state["selected"]
+    for exact in (True, False):
+        for version in state["versions"]:
+            for option in version["options"]:
+                if (option["slug"], option["effort"]) == (now["slug"], now["effort"]) \
+                        and (not exact or version["id"] == now["version"]):
+                    return option_name(version, option)
+    return now["label"] or now["slug"]
+
+
+def match_model(state, query):
+    """(version, option) for a --model value.
+
+    A full name wins; otherwise every word has to be a whole word of the name, so
+    that "GPT-6" is not taken for GPT-6.2, nor 高 for 極高. When versions share a
+    setting ("pro"), the newest one is meant.
+    """
+    versions = [(v, [o for o in v["options"] if o["available"]]) for v in state["versions"]]
+    versions = [(v, options) for v, options in versions if options]
+    if not versions:
+        raise CDPError("the model picker offers nothing to choose from")
+    if query.strip().casefold() == BEST_MODEL:
+        version, options = versions[0]
+        return version, options[-1]
+    words = set(query.casefold().split())
+
+    def full(version, option):
+        return option_name(version, option).casefold() == " ".join(query.casefold().split())
+
+    def by_words(version, option):
+        name = option_name(version, option).casefold().split()
+        return words <= {*name, *(w.removeprefix("gpt-") for w in name),
+                         option["slug"].casefold(), (option["effort"] or "").casefold()}
+
+    for matches in (full, by_words):
+        for version, options in versions:
+            hits = [o for o in options if words and matches(version, o)]
+            if len(hits) == 1:
+                return version, hits[0]
+            if hits:
+                raise CDPError(f"--model {query!r} matches several: "
+                               + ", ".join(repr(option_name(version, o)) for o in hits))
+    raise CDPError(f"no model matches {query!r}; there are: " + ", ".join(dict.fromkeys(
+        repr(option_name(v, o)) for v, options in versions for o in options)))
+
+
+async def select_model(page, query):
+    """Pick a model through the composer's menu, and check that the app took it."""
+    state = await model_state(page)
+    if not state:
+        raise CDPError("could not read the model picker, so --model cannot be honoured")
+    version, option = match_model(state, query)
+    want = (option["slug"], option["effort"])
+
+    def taken(s):
+        return (s["selected"]["slug"], s["selected"]["effort"]) == want
+
+    if taken(state):
+        return state
+    # The button is drawn a moment after the rest of a new chat's composer.
+    if not await page.until("const b = modelButton(); if (!b) return false; b.focus(); "
+                            "return document.activeElement === b;"):
+        raise CDPError("no model picker on screen, so --model cannot be honoured")
+    await page.key("Enter")
+    entry = await page.until("""
+      const r = [...document.querySelectorAll('[role=menuitemradio]')].filter(shown)
+        .find(r => isVersion(r, ARGS.label));
+      if (!r) return null;
+      if (r.getAttribute('aria-checked') !== 'true') r.click();
+      return true;
+    """, {"label": version["label"]}, wait=5)
+    slider = entry and await page.until("""
+      const picked = [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')].filter(shown)
+        .some(r => isVersion(r, ARGS.label));
+      const s = [...document.querySelectorAll('[role=slider]')].find(shown);
+      if (!picked || !s) return null;
+      s.focus();
+      return document.activeElement === s;
+    """, {"label": version["label"]}, wait=5)
+    if slider:
+        await asyncio.sleep(0.3)
+        await page.key("Home")
+        await page.key("ArrowRight", option["step"])
+        await asyncio.sleep(0.4)
+    await page.key("Escape")
+    for _ in range(20):
+        state = await model_state(page)
+        if taken(state):
+            return state
+        await asyncio.sleep(0.2)
+    raise CDPError(f"could not switch to {option_name(version, option)}: the app is still on "
+                   f"{model_name(state)}" + ("" if entry else " (its menu did not open as expected)"))
+
+
+def outdated(state):
+    """Whether the model in use is older than the newest one the picker offers."""
+    newest = [v["id"] for v in state["versions"][:2]]  # the "latest" alias, then what it stands for
+    return bool(newest) and state["selected"]["version"] not in newest
+
+
+def render_models(state):
+    out = [f"in use: {model_name(state)} ({state['selected']['slug']})", ""]
+    for version in state["versions"]:
+        names = [option_name(version, o) for o in version["options"] if o["available"]]
+        out.append(f"{version['label']}: " + ", ".join(names))
+    return "\n".join(out)
+
+
 # --- Asking -----------------------------------------------------------------------
 
-async def type_prompt(page, prompt):
-    """Put `prompt` into the visible composer and send it."""
+async def type_prompt(page, prompt, before):
+    """Put `prompt` into the visible composer and send it.
+
+    `before` is the number of turns the thread already has. Returning means the
+    question left the composer; anything else raises.
+    """
     leftover = await page.run("""
       const ed = editor();
       if (!ed) return {error: 'no composer on screen'};
@@ -666,15 +890,36 @@ async def type_prompt(page, prompt):
     # state; assigning innerText leaves the editor model empty and the send
     # button never appears.
     await page.call("Input.insertText", {"text": prompt})
-    await asyncio.sleep(0.6)
-    sent = await page.run("""
-      const b = composerButtons().find(b => ARGS.labels.includes(labelOf(b).toLowerCase()));
-      if (!b) return false;
-      b.click();
-      return true;
-    """, {"labels": sorted(SEND_LABELS)})
-    if not sent:
-        raise CDPError("send button never appeared -- the composer stayed empty")
+    if not await page.until("const ed = editor(); return !!ed && !!(ed.textContent || '').trim();", wait=5):
+        raise CDPError("the question was NOT sent: the text never reached the composer")
+
+    # The button is on screen but disabled for a moment after typing -- 0.6 s in
+    # a chat that has just opened -- and clicking it then does nothing at all. So
+    # wait for it, and take the question as sent only when the composer has let
+    # go of it. A second click is safe because it happens only while the text is
+    # still sitting there and no turn has appeared.
+    labels = {"labels": sorted(SEND_LABELS), "before": before}
+    why = "the send button never became usable"
+    for _ in range(3):
+        clicked = await page.until("""
+          const b = composerButtons().find(b => ARGS.labels.includes(labelOf(b).toLowerCase()));
+          if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+          b.click();
+          return true;
+        """, labels)
+        if not clicked:
+            break
+        if await page.until("""
+          const ed = editor();
+          return turnEntries().length > ARGS.before || (!!ed && !(ed.textContent || '').trim());
+        """, labels, wait=6):
+            return
+        why = "the app did not react to the send button"
+    await page.run("""
+      const ed = editor();
+      if (ed) { ed.focus(); document.execCommand('selectAll'); document.execCommand('delete'); }
+    """)
+    raise CDPError(f"the question was NOT sent: {why}")
 
 
 LAST_TURN = """
@@ -689,7 +934,8 @@ async def ask(page, prompt, timeout, settle=1.5, poll=0.8):
     started = time.time()
     stop = {"stop": sorted(s.lower() for s in STOP_LABELS)}
     baseline = (await page.run(LAST_TURN, stop, timeout=60))["count"]
-    await type_prompt(page, prompt)
+    await type_prompt(page, prompt, baseline)
+    print("chatgpt-ask: sent, waiting for the answer", file=sys.stderr, flush=True)
 
     # Ours is the last turn once it carries the question's opening words, or once
     # the thread has grown past where it was -- the composer may rewrite leading
@@ -708,7 +954,12 @@ async def ask(page, prompt, timeout, settle=1.5, poll=0.8):
     deadline = started + timeout
     while time.time() < deadline:
         await asyncio.sleep(poll)
-        snap = await page.run(LAST_TURN, stop, timeout=60)
+        try:
+            snap = await page.run(LAST_TURN, stop, timeout=60)
+        except (CDPError, websockets.ConnectionClosed) as exc:
+            lost = CDPError(f"the question was sent, but the app stopped answering: {exc}")
+            lost.sent = True
+            raise lost from exc
         if not ours(snap):
             continue
         turn = snap["turn"]
@@ -722,7 +973,8 @@ async def ask(page, prompt, timeout, settle=1.5, poll=0.8):
         if time.time() - stable_since >= settle:
             return result(True, turn, snap["state"], started)
     turn = snap["turn"] if snap and ours(snap) else {}
-    return result(False, turn, snap.get("state"), started, f"timed out after {timeout}s")
+    return result(False, turn, snap.get("state"), started,
+                  f"the question was sent, but no finished answer came within {timeout}s")
 
 
 def result(ok, turn, state, started, error=""):
@@ -731,7 +983,7 @@ def result(ok, turn, state, started, error=""):
     # composer; the server id only shows up in the route.
     in_route = re.findall(UUID, state.get("route") or "")
     return {
-        "ok": ok, "answer": (turn.get("answer") or "").strip(),
+        "ok": ok, "sent": True, "answer": (turn.get("answer") or "").strip(),
         "elapsed_s": round(time.time() - started, 1), "error": error,
         "chat_url": None if state.get("temporary") else chat_url(state.get("route")),
         "conversation_id": in_route[-1] if in_route else state.get("conversationId"),
@@ -873,6 +1125,12 @@ async def run(args, prompt):
                     f"{r['name']} — {r['id']}" for r in rows)
             data = await project_detail(page, args.list_project)
             return {"ok": True, **data}, render_project(data)
+        if args.list_models:
+            await open_temporary(page, args.allow_history)
+            data = await model_state(page)
+            if not data:
+                raise CDPError("could not read the model picker")
+            return {"ok": True, **data}, render_models(data)
 
         if args.project:
             await open_project(page, args.project)
@@ -886,7 +1144,19 @@ async def run(args, prompt):
             raise CDPError("no composer on screen")
         if not state["temporary"] and args.tag:
             prompt = f"{args.tag} {prompt}"
-        res = await ask(page, prompt, args.timeout)
+        models = await (select_model(page, args.model) if args.model else model_state(page))
+        model = {**models["selected"], "label": model_name(models)} if models else None
+        if model:
+            print(f"chatgpt-ask: model {model['label']}"
+                  + (" -- not the newest; --list-models shows the others" if outdated(models) else ""),
+                  file=sys.stderr, flush=True)
+        timeout = args.timeout
+        if timeout is None:
+            timeout = 900 if (args.project or args.chat or args.keep_chat) else 300
+            if model and "pro" in re.split(r"[^a-z]+", model["slug"].lower()):
+                timeout = PRO_TIMEOUT
+        res = await ask(page, prompt, timeout)
+        res["model"] = model
         res["elapsed_s"] = round(time.time() - started, 1)
         return res, res["answer"]
     finally:
@@ -910,9 +1180,15 @@ def main():
     where.add_argument("--list-project", nargs="?", const="", metavar="NAME|ID|URL",
                        help="list the sidebar's projects, or one project's chats, files and "
                             "instructions; sends nothing")
+    where.add_argument("--list-models", action="store_true",
+                       help="show the models a temporary chat offers and the one it starts on; "
+                            "sends nothing")
+    ap.add_argument("--model", metavar="NAME",
+                    help="model to ask, by its name in --list-models or words of it, or 'best' for "
+                         "the newest at its highest setting (default: whatever the app has selected)")
     ap.add_argument("--timeout", type=int, default=None,
-                    help="seconds to wait for the answer (default 300; 900 with "
-                         "--project/--chat/--keep-chat)")
+                    help="seconds to wait for the answer (default 300; 900 with --project/--chat/--keep-chat; "
+                         f"{PRO_TIMEOUT} with a Pro model)")
     ap.add_argument("--port", type=int, default=9222, help="CDP port ChatGPT.app listens on")
     ap.add_argument("--json", action="store_true", help="emit the full result object")
     ap.add_argument("--tag", default=DEFAULT_TAG,
@@ -931,7 +1207,7 @@ def main():
     if args.doctor:
         sys.exit(doctor(args.port))
 
-    asking = not (args.read or args.list_project is not None)
+    asking = not (args.read or args.list_project is not None or args.list_models)
     prompt = ""
     if asking:
         if not (args.prompt or args.prompt_file):
@@ -944,9 +1220,10 @@ def main():
         if not prompt:
             sys.exit("empty prompt")
     elif args.prompt or args.prompt_file:
-        ap.error("--read and --list-project send nothing; drop --prompt/--prompt-file")
-    if args.timeout is None:
-        args.timeout = 900 if (args.project or args.chat or args.keep_chat) else 300
+        ap.error("--read, --list-project and --list-models send nothing; "
+                 "drop --prompt/--prompt-file")
+    if args.model and not asking:
+        ap.error("--model only applies to a question")
 
     we_started = False
     text = ""
@@ -957,7 +1234,7 @@ def main():
         we_started = ensure_app(args.port)
         result, text = asyncio.run(run(args, prompt))
     except CDPError as exc:
-        result = {"ok": False, "answer": "", "elapsed_s": 0, "error": str(exc)}
+        result = {"ok": False, "sent": exc.sent, "answer": "", "elapsed_s": 0, "error": str(exc)}
     finally:
         # Only clean up an app this call launched: one that was already serving
         # the port belongs to the user's session and is not ours to close.
